@@ -16,16 +16,29 @@ describe('geoService', () => {
   it('geocodes with Nominatim and fetches Gemini activity suggestions', async () => {
     const mockHttp = {
       async get(url) {
-        assert.ok(url.includes('nominatim.openstreetmap.org'));
-        return {
-          data: [
-            {
-              lat: '12.9352',
-              lon: '77.6245',
-              display_name: 'Koramangala, Bengaluru, Karnataka, India',
+        if (url.includes('nominatim.openstreetmap.org')) {
+          return {
+            data: [
+              {
+                lat: '12.9352',
+                lon: '77.6245',
+                display_name: 'Koramangala, Bengaluru, Karnataka, India',
+              },
+            ],
+          };
+        }
+        if (url.includes('photon.komoot.io')) {
+          return {
+            data: {
+              features: [
+                {
+                  geometry: { coordinates: [77.6254123, 12.9362346] },
+                },
+              ],
             },
-          ],
-        };
+          };
+        }
+        throw new Error(`Unexpected GET url: ${url}`);
       },
       async post(url, body, options) {
         assert.ok(url.includes('generativelanguage.googleapis.com'));
@@ -81,6 +94,9 @@ describe('geoService', () => {
     assert.equal(result.resolvedLocation.source, 'geocoded');
     assert.equal(result.venues.length, 1);
     assert.equal(result.venues[0].name, 'Third Wave Coffee Roasters');
+    assert.equal(result.venues[0].coordinateSource, 'osm_verified');
+    assert.equal(result.venues[0].coordinates.latitude, 12.936235);
+    assert.equal(result.venues[0].coordinates.longitude, 77.625412);
     assert.equal(result.venues[0].estimatedCostHint, 350);
     assert.equal(result.venues[0].description, 'Specialty pour-over coffee and pastries.');
     assert.ok(result.venues[0].distanceMeters < 500);
@@ -105,6 +121,72 @@ describe('geoService', () => {
         }),
       (err) => err instanceof ExternalApiError && err.statusCode === 503 && err.code === 'MISSING_API_KEY'
     );
+  });
+
+  it('falls back to secondary Gemini model when primary model returns 503', async () => {
+    const calledModels = [];
+    const mockHttp = {
+      async get() {
+        return { data: { features: [] } };
+      },
+      async post(url) {
+        calledModels.push(url);
+        if (url.includes('gemini-3.5-flash-lite')) {
+          const err = new Error('Model overloaded');
+          err.isAxiosError = true;
+          err.response = { status: 503, data: { error: { message: 'High demand' } } };
+          throw err;
+        }
+        return {
+          data: {
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify({
+                        venues: [
+                          {
+                            name: 'Cubbon Park',
+                            category: 'adventure',
+                            address: 'Kasturba Rd, Bengaluru',
+                            description: 'Morning walk in shaded parklands.',
+                            latitude: 12.9763,
+                            longitude: 77.5929,
+                            rating: 4.8,
+                            priceLevel: 0,
+                            estimatedCost: 0,
+                          },
+                        ],
+                      }),
+                    },
+                  ],
+                },
+              },
+            ],
+          },
+        };
+      },
+    };
+
+    const geo = createGeoService({
+      httpClient: mockHttp,
+      runtimeConfig: { ...baseConfig, placesProvider: 'gemini' },
+    });
+
+    const result = await geo.discoverVenues({
+      latitude: 12.9716,
+      longitude: 77.5946,
+      radius: 5000,
+      category: 'all',
+      limit: 6,
+      budget: 500,
+      currency: 'INR',
+    });
+
+    assert.equal(result.venues.length, 1);
+    assert.equal(result.venues[0].name, 'Cubbon Park');
+    assert.ok(calledModels.some((u) => u.includes('gemini-3.1-flash-lite')));
   });
   it('geocodes text location and fetches Google Places venues', async () => {
     const mockHttp = {

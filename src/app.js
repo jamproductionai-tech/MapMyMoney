@@ -19,6 +19,7 @@ function createApp({ controllerDeps, runtimeConfig = config } = {}) {
   app.use(
     helmet({
       contentSecurityPolicy: false,
+      referrerPolicy: { policy: 'strict-origin-when-cross-origin' },
     })
   );
   app.use(

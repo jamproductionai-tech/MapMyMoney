@@ -6,7 +6,13 @@ const GOOGLE_GEOCODE_URL = 'https://maps.googleapis.com/maps/api/geocode/json';
 const GOOGLE_NEARBY_SEARCH_URL = 'https://maps.googleapis.com/maps/api/place/nearbysearch/json';
 const FOURSQUARE_SEARCH_URL = 'https://api.foursquare.com/v3/places/search';
 const NOMINATIM_SEARCH_URL = 'https://nominatim.openstreetmap.org/search';
+const PHOTON_SEARCH_URL = 'https://photon.komoot.io/api';
 const GEMINI_API_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta/models';
+const GEMINI_FALLBACK_MODELS = ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-flash-lite-latest'];
+
+function roundCoord6(value) {
+  return Number(Number(value).toFixed(6));
+}
 
 const GOOGLE_CATEGORY_PARAMS = {
   all: { keyword: 'restaurant cafe attraction museum park entertainment' },
@@ -229,19 +235,24 @@ function createGeoService({ httpClient = axios, runtimeConfig = config } = {}) {
    */
   async function geocodeWithNominatim(locationText) {
     try {
-      const response = await httpClient.get(NOMINATIM_SEARCH_URL, {
-        params: {
-          q: locationText,
-          format: 'jsonv2',
-          limit: 1,
-          addressdetails: 1,
-        },
-        headers: {
-          'User-Agent': 'MapMyMoney/1.0 (https://localhost)',
-          Accept: 'application/json',
-        },
-        timeout: runtimeConfig.requestTimeoutMs,
-      });
+      const response = await withRetry(
+        () =>
+          httpClient.get(NOMINATIM_SEARCH_URL, {
+            params: {
+              q: locationText,
+              format: 'jsonv2',
+              limit: 1,
+              addressdetails: 1,
+            },
+            headers: {
+              'User-Agent': 'MapMyMoney/1.0 (https://localhost)',
+              Accept: 'application/json',
+            },
+            timeout: runtimeConfig.requestTimeoutMs,
+          }),
+        1,
+        450
+      );
 
       const results = Array.isArray(response.data) ? response.data : [];
       if (results.length === 0) {
@@ -256,14 +267,57 @@ function createGeoService({ httpClient = axios, runtimeConfig = config } = {}) {
       }
 
       return {
-        latitude: lat,
-        longitude: lng,
+        latitude: roundCoord6(lat),
+        longitude: roundCoord6(lng),
         formattedAddress: topMatch.display_name || locationText,
         source: 'geocoded',
       };
     } catch (error) {
       handleUpstreamHttpError(error, 'OpenStreetMap Nominatim');
     }
+  }
+
+  /**
+   * Refines an AI-suggested venue's coordinates against real OpenStreetMap POI data (Photon)
+   * biased toward the search center so map & Google Maps pins match real-world locations precisely.
+   */
+  async function refineVenueWithPhoton({ name, address, centerLat, centerLng, maxAllowedDistance }) {
+    try {
+      const queries = [`${name} ${address}`.trim(), name.trim()];
+      for (const q of queries) {
+        if (!q) continue;
+        const response = await httpClient.get(PHOTON_SEARCH_URL, {
+          params: {
+            q,
+            lat: centerLat,
+            lon: centerLng,
+            limit: 3,
+          },
+          timeout: 2500,
+        });
+
+        const features = Array.isArray(response?.data?.features) ? response.data.features : [];
+        for (const feature of features) {
+          const coords = feature?.geometry?.coordinates;
+          if (!Array.isArray(coords) || coords.length < 2) continue;
+          const osmLng = Number(coords[0]);
+          const osmLat = Number(coords[1]);
+          if (!Number.isFinite(osmLat) || !Number.isFinite(osmLng)) continue;
+
+          const dist = calculateDistanceMeters(centerLat, centerLng, osmLat, osmLng);
+          if (dist !== null && dist <= maxAllowedDistance) {
+            return {
+              latitude: roundCoord6(osmLat),
+              longitude: roundCoord6(osmLng),
+              coordinateSource: 'osm_verified',
+            };
+          }
+        }
+      }
+    } catch {
+      // Graceful fallback to Gemini coordinates if Photon lookup fails or times out
+    }
+    return null;
   }
 
   /**
@@ -281,8 +335,8 @@ function createGeoService({ httpClient = axios, runtimeConfig = config } = {}) {
   }) {
     assertApiKey(runtimeConfig.geminiApiKey, 'Gemini', 'GEMINI_API_KEY');
 
-    const model = runtimeConfig.geminiModel || 'gemini-3.5-flash-lite';
-    const endpoint = `${GEMINI_API_BASE_URL}/${encodeURIComponent(model)}:generateContent`;
+    const primaryModel = runtimeConfig.geminiModel || 'gemini-3.5-flash-lite';
+    const modelCandidates = Array.from(new Set([primaryModel, ...GEMINI_FALLBACK_MODELS]));
     const targetCount = Math.min(Math.max(limit || 10, 6), 12);
 
     const budgetContext =
@@ -311,42 +365,61 @@ function createGeoService({ httpClient = axios, runtimeConfig = config } = {}) {
     ].join('\n');
 
     try {
-      const response = await withRetry(
-        () =>
-          httpClient.post(
-            endpoint,
+      const requestBody = {
+        systemInstruction: {
+          parts: [
             {
-              systemInstruction: {
-                parts: [
-                  {
-                    text: 'You are a local geospatial travel & budget concierge. Always return strictly valid JSON matching the requested schema with real venues and accurate local coordinates near the provided latitude and longitude.',
-                  },
-                ],
-              },
-              contents: [
-                {
-                  role: 'user',
-                  parts: [{ text: prompt }],
-                },
-              ],
-              generationConfig: {
-                temperature: 0.35,
-                maxOutputTokens: 4096,
-                responseMimeType: 'application/json',
-                responseSchema: GEMINI_RESPONSE_SCHEMA,
-              },
+              text: 'You are a local geospatial travel & budget concierge. Always return strictly valid JSON matching the requested schema with real venues and accurate local coordinates near the provided latitude and longitude.',
             },
-            {
-              headers: {
-                'Content-Type': 'application/json',
-                'x-goog-api-key': runtimeConfig.geminiApiKey,
-              },
-              timeout: runtimeConfig.requestTimeoutMs,
-            }
-          ),
-        1,
-        500
-      );
+          ],
+        },
+        contents: [
+          {
+            role: 'user',
+            parts: [{ text: prompt }],
+          },
+        ],
+        generationConfig: {
+          temperature: 0.35,
+          maxOutputTokens: 4096,
+          responseMimeType: 'application/json',
+          responseSchema: GEMINI_RESPONSE_SCHEMA,
+        },
+      };
+
+      const requestOptions = {
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': runtimeConfig.geminiApiKey,
+        },
+        timeout: runtimeConfig.requestTimeoutMs,
+      };
+
+      let response;
+      let lastModelError;
+      for (const candidateModel of modelCandidates) {
+        const endpoint = `${GEMINI_API_BASE_URL}/${encodeURIComponent(candidateModel)}:generateContent`;
+        try {
+          response = await withRetry(
+            () => httpClient.post(endpoint, requestBody, requestOptions),
+            1,
+            450
+          );
+          break;
+        } catch (err) {
+          lastModelError = err;
+          const status = err?.response?.status;
+          const isFallbackWorthy =
+            isRetryableUpstreamError(err) || status === 404;
+          if (!isFallbackWorthy) {
+            throw err;
+          }
+        }
+      }
+
+      if (!response) {
+        throw lastModelError;
+      }
 
       const rawText = response.data?.candidates?.[0]?.content?.parts?.[0]?.text;
       if (typeof rawText !== 'string' || rawText.trim().length === 0) {
@@ -368,7 +441,7 @@ function createGeoService({ httpClient = axios, runtimeConfig = config } = {}) {
       const rawVenues = Array.isArray(parsed?.venues) ? parsed.venues : [];
       const maxAllowedDistance = Math.max(radius * 2.5, 25000);
 
-      return rawVenues
+      const candidates = rawVenues
         .filter((item) => {
           const vLat = Number(item?.latitude);
           const vLng = Number(item?.longitude);
@@ -377,10 +450,22 @@ function createGeoService({ httpClient = axios, runtimeConfig = config } = {}) {
           const dist = calculateDistanceMeters(latitude, longitude, vLat, vLng);
           return dist === null || dist <= maxAllowedDistance;
         })
-        .slice(0, limit)
-        .map((item, idx) => {
-          const vLat = Number(item.latitude);
-          const vLng = Number(item.longitude);
+        .slice(0, limit);
+
+      return Promise.all(
+        candidates.map(async (item, idx) => {
+          const fallbackLat = roundCoord6(Number(item.latitude));
+          const fallbackLng = roundCoord6(Number(item.longitude));
+          const refined = await refineVenueWithPhoton({
+            name: String(item.name).trim(),
+            address: String(item.address || '').trim(),
+            centerLat: latitude,
+            centerLng: longitude,
+            maxAllowedDistance,
+          });
+
+          const vLat = refined ? refined.latitude : fallbackLat;
+          const vLng = refined ? refined.longitude : fallbackLng;
           const normalizedCat = inferAppCategory([item.category || ''], category);
           const numericCost = Number(item.estimatedCost);
           const numericRating = Number(item.rating);
@@ -401,10 +486,12 @@ function createGeoService({ httpClient = axios, runtimeConfig = config } = {}) {
             estimatedCostHint:
               Number.isFinite(numericCost) && numericCost >= 0 ? numericCost : null,
             coordinates: { latitude: vLat, longitude: vLng },
+            coordinateSource: refined ? refined.coordinateSource : 'ai_estimated',
             distanceMeters: calculateDistanceMeters(latitude, longitude, vLat, vLng),
             isOpenNow: null,
           };
-        });
+        })
+      );
     } catch (error) {
       handleUpstreamHttpError(error, 'Gemini');
     }

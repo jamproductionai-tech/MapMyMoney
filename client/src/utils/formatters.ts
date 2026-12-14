@@ -1,7 +1,26 @@
 const ZERO_DECIMAL_CURRENCIES = new Set(['JPY', 'KRW', 'VND', 'IDR']);
 
+export function roundCoord6(value: number): number {
+  return Number(value.toFixed(6));
+}
+
+export function formatCoord6(value: number): string {
+  return value.toFixed(6);
+}
+
+export function formatCoordPair6(latitude: number | null, longitude: number | null): string {
+  if (latitude === null || longitude === null || !Number.isFinite(latitude) || !Number.isFinite(longitude)) {
+    return 'No coordinates';
+  }
+  return `${formatCoord6(latitude)}, ${formatCoord6(longitude)}`;
+}
+
+export function buildGoogleMapsUrl(latitude: number, longitude: number): string {
+  return `https://www.google.com/maps/search/?api=1&query=${formatCoord6(latitude)},${formatCoord6(longitude)}`;
+}
+
 export function formatCurrency(amount: number, currency: string): string {
-  const upper = currency.toUpperCase();
+  const upper = (currency || 'INR').toUpperCase();
   const maxFractionDigits = ZERO_DECIMAL_CURRENCIES.has(upper) ? 0 : Number.isInteger(amount) ? 0 : 2;
 
   try {
@@ -16,27 +35,40 @@ export function formatCurrency(amount: number, currency: string): string {
   }
 }
 
-export function formatDistance(distanceMeters: number | null): string {
-  if (distanceMeters === null || !Number.isFinite(distanceMeters)) {
-    return '—';
+export function formatDateTime(iso: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) {
+    return iso;
   }
-  if (distanceMeters < 1000) {
-    return `${Math.round(distanceMeters)} m`;
-  }
-  return `${(distanceMeters / 1000).toFixed(1)} km`;
+  return new Intl.DateTimeFormat(undefined, {
+    year: 'numeric',
+    month: 'short',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  }).format(date);
 }
 
-export function formatCoordinate(value: number, axis: 'lat' | 'lng'): string {
-  const abs = Math.abs(value).toFixed(4);
-  if (axis === 'lat') {
-    return `${abs}° ${value >= 0 ? 'N' : 'S'}`;
+export function toDateTimeLocalValue(iso: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) {
+    return '';
   }
-  return `${abs}° ${value >= 0 ? 'E' : 'W'}`;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
-export function formatRadius(meters: number): string {
-  if (meters < 1000) {
-    return `${meters} m`;
+export function fromDateTimeLocalValue(localValue: string): string {
+  const parsed = new Date(localValue);
+  if (Number.isNaN(parsed.getTime())) {
+    return new Date().toISOString();
   }
-  return `${(meters / 1000).toFixed(meters % 1000 === 0 ? 0 : 1)} km`;
+  return parsed.toISOString();
+}
+
+export function formatAccuracyMeters(meters: number | null | undefined): string {
+  if (meters === null || meters === undefined || !Number.isFinite(meters)) {
+    return '';
+  }
+  return meters < 10 ? `±${meters.toFixed(1)} m` : `±${Math.round(meters)} m`;
 }
